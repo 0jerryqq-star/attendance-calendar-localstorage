@@ -490,6 +490,7 @@ export default function AttendanceCalendar() {
           --gold-wash: #E8D19B;
           font-family: 'Noto Sans TC', sans-serif;
           color: var(--ink);
+          width: 100%;
           max-width: 420px;
           margin: 0 auto;
           padding: 18px 0;
