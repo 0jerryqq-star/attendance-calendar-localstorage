@@ -8,6 +8,49 @@ const LUNCH_START = "12:00";
 const LUNCH_END = "13:00";
 const STANDARD_DAY_HOURS = 8;
 
+// 「我今天…」下拉選單的選項（除了出工，其他都是「這段時間沒上班」，算法相同）
+const STATUS_LIST = [
+  { value: "work", label: "出工" },
+  { value: "off", label: "排休" },
+  { value: "holiday", label: "公休" },
+  { value: "personal", label: "事假" },
+  { value: "official", label: "公假" },
+  { value: "sick", label: "病假" },
+  { value: "leave", label: "臨請" },
+  { value: "injury", label: "工傷" },
+  { value: "other", label: "其他" },
+];
+const REST_TYPES = STATUS_LIST.filter((s) => s.value !== "work").map((s) => s.value);
+const STATUS_LABEL = Object.fromEntries(STATUS_LIST.map((s) => [s.value, s.label]));
+// 之前用「其他」自己填的名稱，如果剛好是選單裡有的（例如填了「病假」），自動改成那個選項
+const LABEL_TO_STATUS = Object.fromEntries(STATUS_LIST.filter((s) => s.value !== "other").map((s) => [s.label, s.value]));
+
+function cleanSeg(g) {
+  let status = STATUS_LABEL[g.status] ? g.status : "other";
+  let label = status === "other" ? (g.label || "").trim() || "其他" : undefined;
+  if (status === "other" && LABEL_TO_STATUS[label]) {
+    status = LABEL_TO_STATUS[label];
+    label = undefined;
+  }
+  return label ? { status, start: g.start, end: g.end, label } : { status, start: g.start, end: g.end };
+}
+
+function normalizeEntry(entry) {
+  if (!entry) return entry;
+  if (entry.segments && entry.segments.length) return buildEntry(entry.segments);
+  // 舊資料：只有一段，轉成 segments 格式再重新計算（算法跟舊版相同）
+  return buildEntry([{ status: entry.status, start: entry.start || WORK_START, end: entry.end || WORK_END, label: entry.label }]);
+}
+function normalizeMonth(map) {
+  const out = {};
+  for (const d of Object.keys(map || {})) out[d] = normalizeEntry(map[d]);
+  return out;
+}
+
+// 每個月的鎖頭（存在不同前綴，不會混進備份）
+const lockKey = (k) => `atc-lock:${k}`;
+
+
 function pad2(n) {
   return String(n).padStart(2, "0");
 }
@@ -19,6 +62,10 @@ function monthKey(year, monthIndex0) {
 function toMinutes(t) {
   const [h, m] = t.split(":").map(Number);
   return h * 60 + m;
+}
+
+function fromMinutes(min) {
+  return `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
 }
 
 function overlapMin(aStart, aEnd, bStart, bEnd) {
@@ -73,6 +120,75 @@ function calcOff(start, end) {
   return { valid: true, offHours, offFraction, workHours, dayFraction };
 }
 
+// 計算一天（一段到五段時間）的結果。
+// 只有一段而且是排休／其他：跟舊版一樣，上班時間內沒休的部分算出工。
+// 有多段：照每段各自的設定算（出工那段算工時與加班，休的那段算排休／其他）。
+function summarizeDay(segs) {
+  const r = { valid: true, error: "", regularHours: 0, overtimeHours: 0, offHours: 0, otherHours: 0, rest: {} };
+  for (const g of segs) {
+    if (toMinutes(g.end) <= toMinutes(g.start)) return { ...r, valid: false, error: "結束時間需晚於開始時間" };
+  }
+  for (let i = 0; i < segs.length; i++) {
+    for (let j = i + 1; j < segs.length; j++) {
+      if (overlapMin(toMinutes(segs[i].start), toMinutes(segs[i].end), toMinutes(segs[j].start), toMinutes(segs[j].end)) > 0) {
+        return { ...r, valid: false, error: `第 ${i + 1} 段和第 ${j + 1} 段時間重疊了` };
+      }
+    }
+  }
+  if (segs.length === 1 && segs[0].status !== "work") {
+    const o = calcOff(segs[0].start, segs[0].end);
+    if (o.offHours <= 0) return { ...r, valid: false, error: "這段時間不在 08:00–17:00 上班時間內" };
+    r.regularHours = o.workHours;
+    r.rest[segs[0].status] = o.offHours;
+  } else {
+    for (const g of segs) {
+      if (g.status === "work") {
+        const w = calcWork(g.start, g.end);
+        r.regularHours += w.regularHours;
+        r.overtimeHours += w.overtimeHours;
+      } else {
+        const o = calcOff(g.start, g.end);
+        if (o.offHours <= 0) return { ...r, valid: false, error: "休的那段不在 08:00–17:00 上班時間內" };
+        r.rest[g.status] = (r.rest[g.status] || 0) + o.offHours;
+      }
+    }
+  }
+  // offHours = 排休；otherHours = 排休以外所有沒上班的時數（公休、事假…其他）
+  r.offHours = r.rest.off || 0;
+  r.otherHours = Object.keys(r.rest).reduce((sum, k) => (k === "off" ? sum : sum + r.rest[k]), 0);
+  r.workDays = r.regularHours / STANDARD_DAY_HOURS;
+  r.overtimeDays = r.overtimeHours / STANDARD_DAY_HOURS;
+  r.offDays = r.offHours / STANDARD_DAY_HOURS;
+  r.otherDays = r.otherHours / STANDARD_DAY_HOURS;
+  return r;
+}
+
+// 把一段或兩段時間存成一天的資料（上層欄位保留舊格式，舊版 App 也看得懂第一段）
+function buildEntry(segs) {
+  const clean = segs.map(cleanSeg);
+  const r = summarizeDay(clean);
+  const first = clean[0];
+  const entry = {
+    status: first.status,
+    start: first.start,
+    end: first.end,
+    segments: clean,
+    regularHours: r.regularHours,
+    overtimeHours: r.overtimeHours,
+    dayFraction: r.workDays || 0,
+    workHours: r.regularHours,
+    offHours: r.offHours,
+    offDays: r.offDays || 0,
+    otherHours: r.otherHours,
+    otherDays: r.otherDays || 0,
+    offFraction: (r.offDays || 0) + (r.otherDays || 0),
+    rest: r.rest, // 每種假別的時數：{ off: 4, sick: 4, ... }
+    fullDay: clean.length === 1 && first.start === WORK_START && first.end === WORK_END,
+  };
+  if (first.label) entry.label = first.label;
+  return entry;
+}
+
 function fmt(n, decimals = 2) {
   const factor = 10 ** decimals;
   const r = Math.round((n + Number.EPSILON) * factor) / factor;
@@ -89,12 +205,10 @@ export default function AttendanceCalendar() {
   const [activeDay, setActiveDay] = useState(null);
   const [storageError, setStorageError] = useState(false);
 
-  const [draftStatus, setDraftStatus] = useState("none"); // 'none' | 'work' | 'off' | 'holiday'
-  const [draftWorkFullDay, setDraftWorkFullDay] = useState(true);
-  const [draftOffFullDay, setDraftOffFullDay] = useState(true);
-  const [draftHolidayFullDay, setDraftHolidayFullDay] = useState(true);
-  const [draftStart, setDraftStart] = useState(WORK_START);
-  const [draftEnd, setDraftEnd] = useState(WORK_END);
+  // 這一天的時段（最多 5 段），例如：排休 1 小時、臨請 1 小時、出工 1 小時…
+  const MAX_SEGS = 5;
+  const [draftSegs, setDraftSegs] = useState([{ status: "work", start: WORK_START, end: WORK_END, label: "" }]);
+  const updateSeg = (i, patch) => setDraftSegs((list) => list.map((g, k) => (k === i ? { ...g, ...patch } : g)));
   const [saving, setSaving] = useState(false);
   const DISCLAIMER_KEY = "attendance-calendar:disclaimer-hidden";
   const [showDisclaimer, setShowDisclaimer] = useState(() => {
@@ -106,6 +220,22 @@ export default function AttendanceCalendar() {
   });
   const [dontShowAgain, setDontShowAgain] = useState(false);
   const [showRules, setShowRules] = useState(false);
+  // 一週從哪天開始：0 = 禮拜日在最前面，1 = 禮拜一在最前面。
+  // 用不同的前綴存，避免被「備份資料」當成月份資料一起匯出。
+  const WEEK_START_KEY = "atc-setting:week-start";
+  const [weekStart, setWeekStart] = useState(() => {
+    try {
+      return localStorage.getItem(WEEK_START_KEY) === "1" ? 1 : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const changeWeekStart = (v) => {
+    setWeekStart(v);
+    try {
+      localStorage.setItem(WEEK_START_KEY, String(v));
+    } catch {}
+  };
   const handleConfirmDisclaimer = () => {
     if (dontShowAgain) {
       try {
@@ -118,13 +248,45 @@ export default function AttendanceCalendar() {
 
   const key = monthKey(year, monthIndex);
 
+  // 這個月是否鎖住（預設未上鎖）
+  const [locked, setLocked] = useState(false);
+  const [lockMsg, setLockMsg] = useState(false);
+  const [showOtherDetail, setShowOtherDetail] = useState(false); // 按住「其他」顯示細項
+  useEffect(() => {
+    try {
+      setLocked(localStorage.getItem(lockKey(key)) === "1");
+    } catch {
+      setLocked(false);
+    }
+    setLockMsg(false);
+  }, [key]);
+  const toggleLock = (e) => {
+    e.stopPropagation(); // 不要觸發「回到本月」
+    const next = !locked;
+    setLocked(next);
+    setLockMsg(false);
+    try {
+      if (next) localStorage.setItem(lockKey(key), "1");
+      else localStorage.removeItem(lockKey(key));
+    } catch {}
+  };
+  const onDayClick = (day) => {
+    if (locked) {
+      setLockMsg(true);
+      clearTimeout(window.__acLockTimer);
+      window.__acLockTimer = setTimeout(() => setLockMsg(false), 2500);
+      return;
+    }
+    setActiveDay(day);
+  };
+
   // 每次月份切換（key 改變）時，從 localStorage 讀取該月的資料
   useEffect(() => {
     setLoading(true);
     setLoaded(false);
     try {
       const raw = localStorage.getItem(key);
-      setStatusMap(raw ? JSON.parse(raw) : {});
+      setStatusMap(raw ? normalizeMonth(JSON.parse(raw)) : {});
       setStorageError(false);
     } catch (e) {
       // 讀取失敗（例如資料損毀或無痕模式限制）時，畫面顯示為空月份
@@ -154,31 +316,10 @@ export default function AttendanceCalendar() {
   useEffect(() => {
     if (activeDay == null) return;
     const entry = statusMap[activeDay];
-    if (entry && entry.status === "work") {
-      setDraftStatus("work");
-      const fullDay =
-        entry.fullDay !== undefined ? entry.fullDay : entry.start === WORK_START && entry.end === WORK_END;
-      setDraftWorkFullDay(fullDay);
-      setDraftStart(entry.start || WORK_START);
-      setDraftEnd(entry.end || WORK_END);
-    } else if (entry && entry.status === "off") {
-      setDraftStatus("off");
-      setDraftOffFullDay(!!entry.fullDay);
-      setDraftStart(entry.start || WORK_START);
-      setDraftEnd(entry.end || WORK_END);
-    } else if (entry && entry.status === "holiday") {
-      setDraftStatus("holiday");
-      setDraftHolidayFullDay(!!entry.fullDay);
-      setDraftStart(entry.start || WORK_START);
-      setDraftEnd(entry.end || WORK_END);
-    } else {
-      setDraftStatus("none");
-      setDraftWorkFullDay(true);
-      setDraftOffFullDay(true);
-      setDraftHolidayFullDay(true);
-      setDraftStart(WORK_START);
-      setDraftEnd(WORK_END);
-    }
+    const segs = entry && entry.segments ? entry.segments : [];
+    // 還沒排定的日子，預設「出工 08:00–17:00」，直接按完成就好
+    const a = segs[0] || { status: "work", start: WORK_START, end: WORK_END };
+    setDraftSegs((segs.length ? segs : [a]).map((g) => ({ status: g.status, start: g.start, end: g.end, label: g.label || "" })));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeDay]);
 
@@ -192,81 +333,49 @@ export default function AttendanceCalendar() {
     setActiveDay(null);
   };
 
-  const workPreview = useMemo(() => calcWork(draftStart, draftEnd), [draftStart, draftEnd]);
-  const offPreview = useMemo(() => calcOff(draftStart, draftEnd), [draftStart, draftEnd]);
+  const preview = useMemo(() => summarizeDay(draftSegs), [draftSegs]);
 
-  const selectStatus = (status) => {
-    setDraftStatus(status);
-    setDraftStart(WORK_START);
-    setDraftEnd(WORK_END);
-    if (status === "work") setDraftWorkFullDay(true);
-    if (status === "off") setDraftOffFullDay(true);
-    if (status === "holiday") setDraftHolidayFullDay(true);
+  // 按「＋ 然後…」加一段：
+  // 第一次加，如果第一段是整天，自動切成「08:00–12:00」＋「13:00–17:00」；
+  // 之後再加，從上一段的最後 1 小時切出來（上一段太短就接在它後面 1 小時）。
+  const addSeg = () => {
+    setDraftSegs((list) => {
+      if (list.length >= MAX_SEGS) return list;
+      const last = list[list.length - 1];
+      const ls = toMinutes(last.start);
+      const le = toMinutes(last.end);
+      const next = list.slice(0, -1);
+      if (list.length === 1 && ls < toMinutes(LUNCH_START) && le > toMinutes(LUNCH_START)) {
+        next.push({ ...last, end: LUNCH_START });
+        next.push({ status: "work", start: LUNCH_END, end: le > toMinutes(WORK_END) ? last.end : WORK_END, label: "" });
+      } else if (le - ls > 60) {
+        next.push({ ...last, end: fromMinutes(le - 60) });
+        next.push({ status: "work", start: fromMinutes(le - 60), end: last.end, label: "" });
+      } else {
+        next.push(last);
+        next.push({ status: "work", start: last.end, end: fromMinutes(Math.min(le + 60, 23 * 60 + 59)), label: "" });
+      }
+      return next;
+    });
   };
 
-  const toggleWorkFullDay = () => {
-    setDraftWorkFullDay((prev) => !prev);
-    setDraftStart(WORK_START);
-    setDraftEnd(WORK_END);
-  };
-
-  const toggleOffFullDay = () => {
-    setDraftOffFullDay((prev) => !prev);
-    setDraftStart(WORK_START);
-    setDraftEnd(WORK_END);
-  };
-
-  const toggleHolidayFullDay = () => {
-    setDraftHolidayFullDay((prev) => !prev);
-    setDraftStart(WORK_START);
-    setDraftEnd(WORK_END);
+  // 移除一段：時間還給上一段（上一段剛好接著它的話）；
+  // 只剩一段而且結束在 12:00，自動接回 17:00
+  const removeSeg = (i) => {
+    setDraftSegs((list) => {
+      if (i === 0 || list.length <= 1) return list;
+      const removed = list[i];
+      const next = list.filter((_, k) => k !== i);
+      const prev = next[i - 1];
+      if (prev.end === removed.start) next[i - 1] = { ...prev, end: removed.end };
+      if (next.length === 1 && next[0].end === LUNCH_START) next[0] = { ...next[0], end: WORK_END };
+      return next;
+    });
   };
 
   const handleConfirm = () => {
-    if (draftStatus === "none") {
-      commitDay(activeDay, null);
-      return;
-    }
-    if (draftStatus === "work") {
-      if (!workPreview.valid) return;
-      commitDay(activeDay, {
-        status: "work",
-        fullDay: draftWorkFullDay,
-        start: draftStart,
-        end: draftEnd,
-        regularHours: workPreview.regularHours,
-        overtimeHours: workPreview.overtimeHours,
-        dayFraction: workPreview.dayFraction,
-      });
-      return;
-    }
-    if (draftStatus === "off") {
-      if (!offPreview.valid) return;
-      commitDay(activeDay, {
-        status: "off",
-        fullDay: draftOffFullDay,
-        start: draftStart,
-        end: draftEnd,
-        offFraction: offPreview.offFraction,
-        offHours: offPreview.offHours,
-        workHours: offPreview.workHours,
-        dayFraction: offPreview.dayFraction,
-      });
-      return;
-    }
-    if (draftStatus === "holiday") {
-      if (!offPreview.valid) return;
-      commitDay(activeDay, {
-        status: "holiday",
-        fullDay: draftHolidayFullDay,
-        start: draftStart,
-        end: draftEnd,
-        offFraction: offPreview.offFraction,
-        offHours: offPreview.offHours,
-        workHours: offPreview.workHours,
-        dayFraction: offPreview.dayFraction,
-      });
-    }
+    if (!preview.valid) return;
+    commitDay(activeDay, buildEntry(draftSegs));
   };
 
   const goMonth = (delta) => {
@@ -292,7 +401,8 @@ export default function AttendanceCalendar() {
   };
 
   const daysInMonth = new Date(year, monthIndex + 1, 0).getDate();
-  const firstWeekday = new Date(year, monthIndex, 1).getDay();
+  // 這個月 1 號前面要空幾格（依照一週從禮拜日或禮拜一開始）
+  const firstWeekday = (new Date(year, monthIndex, 1).getDay() - weekStart + 7) % 7;
   const daysInPrevMonth = new Date(year, monthIndex, 0).getDate();
 
   const cells = [];
@@ -316,33 +426,50 @@ export default function AttendanceCalendar() {
   const stats = useMemo(() => {
     let workDaysSum = 0;
     let overtimeSum = 0;
-    let offSum = 0;
-    let holidaySum = 0;
     let setCount = 0;
+    const restDays = Object.fromEntries(REST_TYPES.map((t) => [t, 0])); // 每種假別各幾天
+    const otherByLabel = {}; // 「其他」的細項：{ 喪假: 1, ... }
     for (let d = 1; d <= daysInMonth; d++) {
       const entry = statusMap[d];
       if (!entry) continue;
-      if (entry.status === "work") {
-        workDaysSum += entry.dayFraction || 0;
-        overtimeSum += entry.overtimeHours || 0;
-        setCount += 1;
-      } else if (entry.status === "off") {
-        offSum += entry.offFraction != null ? entry.offFraction : 1;
-        workDaysSum += entry.dayFraction || 0;
-        setCount += 1;
-      } else if (entry.status === "holiday") {
-        holidaySum += entry.offFraction != null ? entry.offFraction : 1;
-        workDaysSum += entry.dayFraction || 0;
-        setCount += 1;
+      workDaysSum += entry.dayFraction || 0;
+      overtimeSum += entry.overtimeHours || 0;
+      setCount += 1;
+      const rest = entry.rest || {};
+      for (const t of Object.keys(rest)) restDays[t] = (restDays[t] || 0) + rest[t] / STANDARD_DAY_HOURS;
+      if (rest.other > 0 && entry.segments) {
+        const segs = entry.segments;
+        for (const g of segs) {
+          if (g.status !== "other") continue;
+          const h = segs.length === 1 ? rest.other : calcOff(g.start, g.end).offHours;
+          const name = g.label || "其他";
+          otherByLabel[name] = (otherByLabel[name] || 0) + h / STANDARD_DAY_HOURS;
+        }
       }
     }
-    return { workDaysSum, overtimeSum, offSum, holidaySum, unset: daysInMonth - setCount };
+    return { workDaysSum, overtimeSum, restDays, otherByLabel, unset: daysInMonth - setCount };
   }, [statusMap, daysInMonth]);
 
   const activeDate = activeDay ? new Date(year, monthIndex, activeDay) : null;
-  const confirmDisabled =
-    (draftStatus === "work" && !workPreview.valid) ||
-    ((draftStatus === "off" || draftStatus === "holiday") && !offPreview.valid);
+  const confirmDisabled = !preview.valid;
+  // 小卡上每種假別分開列：排休 1 小時、病假 1 小時、公休 4 小時…（「其他」依自己填的名稱分開）
+  const restRows = (() => {
+    if (!preview.valid) return [];
+    const rows = [];
+    for (const t of REST_TYPES) {
+      if (t === "other" || !(preview.rest[t] > 0)) continue;
+      rows.push({ key: t, type: t, name: STATUS_LABEL[t], h: preview.rest[t] });
+    }
+    const byLabel = {};
+    for (const g of draftSegs) {
+      if (g.status !== "other") continue;
+      const h = draftSegs.length === 1 ? preview.rest.other || 0 : calcOff(g.start, g.end).offHours;
+      const name = (g.label || "").trim() || "其他";
+      byLabel[name] = (byLabel[name] || 0) + h;
+    }
+    for (const [name, h] of Object.entries(byLabel)) if (h > 0) rows.push({ key: "o-" + name, type: "other", name, h });
+    return rows;
+  })();
 
   // 向瀏覽器要求「持久儲存」，降低空間不足時資料被系統清掉的機率（不保證一定成功）
   useEffect(() => {
@@ -416,7 +543,7 @@ export default function AttendanceCalendar() {
         if (!window.confirm(`將還原 ${keys.length} 個月份的資料，會覆蓋目前相同月份的內容，確定嗎？`)) return;
         keys.forEach((k) => localStorage.setItem(k, JSON.stringify(data[k])));
         const current = localStorage.getItem(key);
-        setStatusMap(current ? JSON.parse(current) : {});
+        setStatusMap(current ? normalizeMonth(JSON.parse(current)) : {});
         alert("還原完成");
       } catch (err) {
         alert("還原失敗，檔案格式不正確");
@@ -436,6 +563,11 @@ export default function AttendanceCalendar() {
         backgroundColor: "#F4EFE4", // 用紙色當底色，避免存出來背景變透明/變黑
         scale: 2, // 放大解析度，存出來的圖比較清楚
         useCORS: true,
+        // 存出來的圖，上下多留一點白（只影響圖片，不影響畫面）
+        onclone: (doc) => {
+          const el = doc.querySelector(".ac-capture");
+          if (el) el.style.padding = "36px 16px 40px";
+        },
       });
       const fileName = `我愛鐵支撐-${year}-${pad2(monthIndex + 1)}.png`;
 
@@ -486,6 +618,12 @@ export default function AttendanceCalendar() {
           --work: #2D4159;
           --off: #A3312A;
           --holiday: #3E6E58;
+          --personal: #B8742A;
+          --official: #2F6F8F;
+          --sick: #6B5B8A;
+          --leave: #C2571A;
+          --injury: #8E3B5B;
+          --other: #6E6A62;
           --sun: #9A4A3C;
           --gold-wash: #E8D19B;
           font-family: 'Noto Sans TC', sans-serif;
@@ -518,6 +656,14 @@ export default function AttendanceCalendar() {
         .ac-year { display:block; font-size:18px; color:var(--ink-soft); }
         .ac-month { font-family:'Noto Serif TC', serif; font-weight:900; font-size:49px; line-height:1.15; }
 
+        .ac-month-wrap { position:relative; display:inline-block; }
+        .ac-lock {
+          position:absolute; left:100%; top:50%; transform:translateY(-50%); margin-left:6px;
+          background:none; border:none; padding:6px; font-size:24px; line-height:1; cursor:pointer;
+          opacity:.45; filter:grayscale(1); transition: opacity .15s ease;
+        }
+        .ac-lock.is-locked { opacity:1; filter:none; }
+        .ac-hint.is-warn { color: var(--off); font-weight:700; }
         .ac-hint { text-align:center; font-size:18px; color:var(--ink-soft); margin: 5px 0 21px; }
 
         .ac-weekrow { display:grid; grid-template-columns: repeat(7, minmax(0, 1fr)); margin-bottom:4px; }
@@ -547,22 +693,69 @@ export default function AttendanceCalendar() {
         }
         .ac-daynum.is-ring-half { border-style: dashed; }
         .ac-daynum.is-ring-holiday { border-color: var(--holiday); color: var(--holiday); }
+        .ac-daynum.is-ring-personal { border-color: var(--personal); color: var(--personal); }
+        .ac-daynum.is-ring-official { border-color: var(--official); color: var(--official); }
+        .ac-daynum.is-ring-sick { border-color: var(--sick); color: var(--sick); }
+        .ac-daynum.is-ring-leave { border-color: var(--leave); color: var(--leave); }
+        .ac-daynum.is-ring-injury { border-color: var(--injury); color: var(--injury); }
+        .ac-daynum.is-ring-other { border-color: var(--other); color: var(--other); }
+        .ac-worklabel.is-rest-tag { font-weight:700; }
+        .ac-worklabel.t-holiday, .ac-preview-rest.t-holiday { color: var(--holiday); }
+        .ac-worklabel.t-personal, .ac-preview-rest.t-personal { color: var(--personal); }
+        .ac-worklabel.t-official, .ac-preview-rest.t-official { color: var(--official); }
+        .ac-worklabel.t-sick, .ac-preview-rest.t-sick { color: var(--sick); }
+        .ac-worklabel.t-leave, .ac-preview-rest.t-leave { color: var(--leave); }
+        .ac-worklabel.t-injury, .ac-preview-rest.t-injury { color: var(--injury); }
+        .ac-worklabel.t-other, .ac-preview-rest.t-other { color: var(--other); }
+        .ac-preview-rest { margin-top:4px; }
+        .ac-preview-rest.t-off { color: var(--off); }
         .ac-worklabel { font-size:14px; color:var(--ink-soft); line-height:1; white-space:nowrap; }
         .ac-worklabel.is-placeholder { visibility: hidden; }
         .ac-worklabel .ac-ot { color: var(--off); font-weight:700; margin-left:1px; }
 
-        .ac-stats { display:grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-top:1px solid var(--rule); margin-top:21px; padding-top:18px; }
+        .ac-stats { display:grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-top:1px solid var(--rule); margin-top:16px; padding-top:12px; }
         .ac-stat { text-align:center; border-right:1px solid var(--rule); min-width:0; overflow:hidden; }
         .ac-stat:last-child { border-right:none; }
-        .ac-stat-num { font-family:'Noto Serif TC', serif; font-weight:700; font-size:34px; line-height:1; color:var(--ink); }
+        .ac-stats.is-row2 { grid-template-columns: repeat(6, minmax(0, 1fr)); margin-top:8px; padding-top:8px; border-top:1px dashed var(--rule); }
+        .ac-stats.is-row2 .ac-stat-num { height:24px; line-height:24px; }
+        .ac-stats.is-row2 .ac-stat-label { font-size:15px; }
+        .ac-stat { position:relative; }
+        .ac-stat.is-holdable { overflow:visible; cursor:pointer; -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; touch-action:none; }
+        .ac-other-pop {
+          position:absolute; bottom:calc(100% + 10px); left:50%; transform:translateX(-50%);
+          background:var(--other); color:#fff; border-radius:12px; padding:10px 14px; min-width:140px;
+          box-shadow:0 10px 24px -8px rgba(0,0,0,.45); z-index:20; pointer-events:none; animation: ac-other-pop-in .12s ease;
+        }
+        /* 自己的動畫，保留 translateX(-50%)，才不會一出現先偏右再跳回中間 */
+        @keyframes ac-other-pop-in {
+          from { opacity:0; transform:translateX(-50%) translateY(6px); }
+          to { opacity:1; transform:translateX(-50%) translateY(0); }
+        }
+        .ac-other-pop::after {
+          content:""; position:absolute; top:100%; left:50%; transform:translateX(-50%);
+          border:8px solid transparent; border-top-color:var(--other);
+        }
+        /* 「其他」在第二行最右邊，小框改成靠右對齊，才不會超出畫面 */
+        .ac-stats.is-row2 .ac-other-pop { left:auto; right:-4px; transform:none; animation: ac-other-pop-in-r .12s ease; }
+        .ac-stats.is-row2 .ac-other-pop::after { left:auto; right:22px; transform:none; }
+        @keyframes ac-other-pop-in-r { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:translateY(0); } }
+        .ac-other-pop-row { display:flex; justify-content:space-between; gap:14px; font-size:18px; line-height:1.7; white-space:nowrap; }
+        .ac-other-pop-empty { font-size:16px; white-space:nowrap; }
+        .ac-stat-num { font-family:'Noto Serif TC', serif; font-weight:700; font-size:34px; line-height:32px; height:32px; display:flex; align-items:center; justify-content:center; white-space:nowrap; color:var(--ink); }
         .ac-stat-num.n-work { color: var(--work); }
         .ac-stat-sub { font-size:16px; line-height:1; margin-top:5px; color:var(--work); font-weight:700; }
         .ac-stat-num.n-off { color: var(--off); }
         .ac-stat-num.n-holiday { color: var(--holiday); }
+        .ac-stat-num.n-personal { color: var(--personal); }
+        .ac-stat-num.n-official { color: var(--official); }
+        .ac-stat-num.n-sick { color: var(--sick); }
+        .ac-stat-num.n-leave { color: var(--leave); }
+        .ac-stat-num.n-injury { color: var(--injury); }
+        .ac-stat-num.n-other { color: var(--other); }
         .ac-stat-num.n-unset { color: var(--ink-soft); }
-        .ac-stat-label { font-size:17px; color:var(--ink-soft); margin-top:5px; }
+        .ac-stat-label { font-size:17px; color:var(--ink-soft); margin-top:1px; line-height:1.2; white-space:nowrap; }
 
-        .ac-overtime-line { text-align:center; font-size:18px; color:var(--ink-soft); margin-top:13px; }
+        .ac-overtime-line { text-align:center; font-size:18px; color:var(--ink-soft); margin-top:8px; }
         .ac-overtime-line b { color: var(--off); font-family:'Noto Serif TC', serif; }
 
         .ac-note { text-align:center; font-size:14px; color:var(--ink-soft); margin-top:13px; }
@@ -602,22 +795,59 @@ export default function AttendanceCalendar() {
         }
         .ac-timefield input:disabled { background: var(--paper-edge); color: var(--ink-soft); opacity:.7; cursor:not-allowed; }
 
-        .ac-toggle-row { display:flex; justify-content:flex-end; margin: -5px 0 16px; }
-        .ac-fullday-toggle {
-          padding:10px 23px;
-          font-size:18px; font-weight:700; border-radius:10px;
-          border:1.5px solid var(--off); background:var(--off); color:#fff; cursor:pointer;
-          white-space:nowrap; transition: background-color .15s ease, color .15s ease;
+        /* 小卡：下拉選單 */
+        .ac-sheet-date { margin-bottom:18px; }
+        .ac-pick-row { display:flex; align-items:center; gap:10px; margin-bottom:14px; }
+        .ac-pick-label { font-size:22px; font-weight:700; white-space:nowrap; min-width:66px; }
+        .ac-pick-dash { font-size:20px; color:var(--ink-soft); white-space:nowrap; }
+        .ac-select {
+          flex:1; min-width:0; font-family:'Noto Sans TC', sans-serif; font-size:22px; font-weight:600; color:var(--ink);
+          border:1.5px solid var(--rule); border-radius:10px; padding:12px 34px 12px 12px; background-color:#fff;
+          -webkit-appearance:none; appearance:none; cursor:pointer;
+          background-image: linear-gradient(45deg, transparent 50%, var(--ink-soft) 50%), linear-gradient(135deg, var(--ink-soft) 50%, transparent 50%);
+          background-position: calc(100% - 18px) 50%, calc(100% - 12px) 50%;
+          background-size: 6px 6px, 6px 6px; background-repeat:no-repeat;
         }
-        .ac-fullday-toggle.is-off { background:var(--paper); color:var(--off); }
-        .ac-fullday-toggle-work { border-color: var(--work); background: var(--work); }
-        .ac-fullday-toggle-work.is-off { background:var(--paper); color:var(--work); border-color: var(--work); }
-        .ac-fullday-toggle-holiday { border-color: var(--holiday); background: var(--holiday); }
-        .ac-fullday-toggle-holiday.is-off { background:var(--paper); color:var(--holiday); border-color: var(--holiday); }
+        .ac-select-status { color:#fff; border-color:transparent;
+          background-image: linear-gradient(45deg, transparent 50%, #fff 50%), linear-gradient(135deg, #fff 50%, transparent 50%); }
+        .ac-select-status option { color: var(--ink); background:#fff; }
+        .ac-select-status.st-work { background-color: var(--work); }
+        .ac-select-status.st-off { background-color: var(--off); }
+        .ac-select-status.st-holiday { background-color: var(--holiday); }
+        .ac-select-status.st-personal { background-color: var(--personal); }
+        .ac-select-status.st-official { background-color: var(--official); }
+        .ac-select-status.st-sick { background-color: var(--sick); }
+        .ac-select-status.st-leave { background-color: var(--leave); }
+        .ac-select-status.st-injury { background-color: var(--injury); }
+        .ac-select-status.st-other { background-color: var(--other); }
+        .ac-other-input {
+          width:100%; font-family:'Noto Sans TC', sans-serif; font-size:20px; color:var(--ink);
+          border:1.5px solid var(--other); border-radius:10px; padding:12px; background:#fff; margin-bottom:14px;
+        }
+        .ac-time-input {
+          flex:1; min-width:0; font-family:'Noto Sans TC', sans-serif; font-size:22px; font-weight:600; color:var(--ink);
+          border:1.5px solid var(--rule); border-radius:10px; padding:12px 8px; background:#fff; text-align:center;
+        }
+        .ac-time-input::-webkit-date-and-time-value { text-align:center; }
+        .ac-second { border-top:1px dashed var(--rule); padding-top:14px; margin-top:2px; }
+        .ac-second-add {
+          width:100%; padding:11px; border-radius:10px; border:1.5px dashed var(--rule); background:transparent;
+          color:var(--ink-soft); font-size:17px; font-weight:600; cursor:pointer; margin-bottom:14px;
+        }
+        .ac-seg-remove {
+          flex:none; width:44px; height:48px; border-radius:10px; border:1.5px solid var(--rule);
+          background:#fff; color:var(--ink-soft); font-size:20px; font-weight:700; cursor:pointer;
+        }
+        .ac-preview-off { color: var(--off); margin-top:4px; }
+        .ac-preview-other { color: var(--other); margin-top:4px; }
+        .ac-clear {
+          width:100%; margin-top:10px; padding:12px; border-radius:10px; border:1.5px solid var(--rule);
+          background:var(--paper); color:var(--ink-soft); font-size:17px; font-weight:600; cursor:pointer;
+        }
 
         .ac-preview { font-size:20px; text-align:center; color:var(--ink-soft); margin-bottom:8px; min-height:23px; }
         .ac-preview b { color:var(--ink); font-weight:700; }
-        .ac-preview-ot { color: var(--off); }
+        .ac-preview-ot { color: var(--off); margin-top:4px; }
         .ac-preview-warn { color: var(--off); }
 
         .ac-rule-note { font-size:17px; color:var(--ink-soft); text-align:center; margin-bottom:18px; line-height:1.5; }
@@ -654,6 +884,8 @@ export default function AttendanceCalendar() {
         .ac-card-title { font-family:'Noto Serif TC', serif; font-weight:900; font-size:22px; margin-bottom:8px; }
         .ac-disclaimer-list { margin:0 0 10px; padding-left:22px; font-size:16px; line-height:1.6; color:var(--ink); text-align:justify; line-break:strict; }
         .ac-disclaimer-list li { margin-bottom:10px; }
+        .ac-setting-label { font-size:17px; color:var(--ink); margin-bottom:8px; }
+        .ac-seg-setting { margin-bottom:10px; background:var(--paper); }
         .ac-dontshow { display:flex; align-items:center; justify-content:center; gap:12px; margin:6px 0 14px; font-size:22px; color:var(--ink); cursor:pointer; }
         .ac-dontshow input { width:28px; height:28px; accent-color: var(--work); cursor:pointer; margin:0; }
       `}</style>
@@ -669,51 +901,80 @@ export default function AttendanceCalendar() {
           </button>
           <div className="ac-title" onClick={goToday} title="回到本月">
             <span className="ac-year">{year} 年</span>
-            <span className="ac-month">{monthIndex + 1} 月</span>
+            <span className="ac-month-wrap">
+              <span className="ac-month">{monthIndex + 1} 月</span>
+              {/* 鎖頭：存圖時不會出現（data-html2canvas-ignore） */}
+              <button
+                className={`ac-lock ${locked ? "is-locked" : ""}`}
+                onClick={toggleLock}
+                data-html2canvas-ignore="true"
+                aria-label={locked ? "已鎖住，按一下解鎖" : "未上鎖，按一下鎖住"}
+              >
+                {locked ? "🔒" : "🔓"}
+              </button>
+            </span>
           </div>
           <button className="ac-nav" onClick={() => goMonth(1)} aria-label="下個月">
             <ChevronRight size={29} />
           </button>
         </div>
-        <p className="ac-hint">點選日期，標記出工、排休或公休</p>
+        <p className={`ac-hint ${lockMsg ? "is-warn" : ""}`}>
+          {lockMsg ? "這個月已鎖住，要修改請先按 🔒 解鎖" : locked ? "這個月已鎖住" : "點日期，記錄今天的出勤"}
+        </p>
 
         <div className="ac-weekrow">
-          {WEEKDAYS.map((w, i) => (
-            <div key={w} className={`ac-weekday ${i === 0 ? "is-sun" : ""}`}>
-              {w}
-            </div>
-          ))}
+          {WEEKDAYS.map((_, i) => {
+            const d = (i + weekStart) % 7;
+            return (
+              <div key={d} className={`ac-weekday ${d === 0 ? "is-sun" : ""}`}>
+                {WEEKDAYS[d]}
+              </div>
+            );
+          })}
         </div>
 
         <div className="ac-grid">
           {cells.map((cell) => {
             const entry = cell.inMonth ? statusMap[cell.day] : undefined;
             const todayFlag = cell.inMonth && isToday(cell.day);
-            const isOff = entry && entry.status === "off";
-            const isHoliday = entry && entry.status === "holiday";
-            const isRestType = isOff || isHoliday;
-            const isHalfRest = isRestType && (entry.offFraction || 0) < 1;
-            const hasWorkHours = entry && (entry.status === "work" || (isRestType && entry.dayFraction > 0));
-            const hours = entry ? (entry.status === "work" ? entry.regularHours : entry.workHours) : 0;
+            const segs = entry && entry.segments ? entry.segments : [];
+            const restSegs = segs.filter((g) => g.status !== "work");
+            const hasOff = restSegs.some((g) => g.status === "off");
+            const isRestType = restSegs.length > 0;
+            // 圈圈顏色：有排休用紅色，不然用第一段假別的顏色
+            const ringType = hasOff ? "off" : isRestType ? restSegs[0].status : null;
+            const restDays = entry ? (entry.offDays || 0) + (entry.otherDays || 0) : 0;
+            const isHalfRest = isRestType && restDays < 1;
+            const hasWorkHours = entry && ((entry.regularHours || 0) > 0 || (entry.overtimeHours || 0) > 0);
+            const hours = entry ? entry.regularHours || 0 : 0;
+            // 整天沒上班（排休以外）時，日期下面顯示假別名稱（最多 3 個字）
+            const restTag =
+              !hasWorkHours && !hasOff && isRestType
+                ? (restSegs[0].status === "other" ? restSegs[0].label || "其他" : STATUS_LABEL[restSegs[0].status]).slice(0, 3)
+                : null;
             return (
               <button
                 key={cell.key}
                 className={`ac-cell ${!cell.inMonth ? "is-outside" : ""} ${todayFlag ? "is-today" : ""}`}
                 disabled={!cell.inMonth}
-                onClick={() => cell.inMonth && setActiveDay(cell.day)}
+                onClick={() => cell.inMonth && onDayClick(cell.day)}
               >
                 <span
-                  className={`ac-daynum ${isRestType ? "is-ring" : ""} ${isHoliday ? "is-ring-holiday" : ""} ${
+                  className={`ac-daynum ${isRestType ? "is-ring" : ""} ${ringType && ringType !== "off" ? `is-ring-${ringType}` : ""} ${
                     isHalfRest ? "is-ring-half" : ""
                   }`}
                 >
                   {cell.day}
                 </span>
-                <span className={`ac-worklabel ${hasWorkHours ? "" : "is-placeholder"}`}>
-                  {hasWorkHours ? (
+                <span
+                  className={`ac-worklabel ${hasWorkHours || restTag ? "" : "is-placeholder"} ${restTag ? `is-rest-tag t-${ringType}` : ""}`}
+                >
+                  {restTag ? (
+                    restTag
+                  ) : hasWorkHours ? (
                     <>
                       {fmt(hours, 2)}h
-                      {entry.status === "work" && entry.overtimeHours > 0 && (
+                      {entry.overtimeHours > 0 && (
                         <span className="ac-ot">+{fmt(entry.overtimeHours, 2)}</span>
                       )}
                     </>
@@ -726,38 +987,71 @@ export default function AttendanceCalendar() {
           })}
         </div>
 
-        <div className="ac-stats">
-          <div className="ac-stat">
-            {(() => {
-              const s = loading ? "–" : fmt(stats.workDaysSum, 4);
-              const size = s.length <= 4 ? 34 : s.length === 5 ? 29 : s.length === 6 ? 24 : 21;
+        {[
+          // 第一行：出工（含加班換算的天數）、排休、公休、未排定
+          [
+            { key: "work", label: "出工", value: stats.workDaysSum + stats.overtimeSum / STANDARD_DAY_HOURS },
+            { key: "off", label: "排休", value: stats.restDays.off },
+            { key: "holiday", label: "公休", value: stats.restDays.holiday },
+            { key: "unset", label: "未排定", value: stats.unset },
+          ],
+          // 第二行：其他各種假
+          ["personal", "official", "sick", "leave", "injury", "other"].map((t) => ({
+            key: t,
+            label: STATUS_LABEL[t],
+            value: stats.restDays[t],
+          })),
+        ].map((row, rowIndex) => (
+          <div className={`ac-stats ${rowIndex === 1 ? "is-row2" : ""}`} key={rowIndex}>
+            {row.map((it) => {
+              const t = loading ? "–" : fmt(it.value || 0, 4);
+              // 字太長就縮小，確保排得下一行
+              const size =
+                rowIndex === 0
+                  ? t.length <= 3 ? 34 : t.length === 4 ? 30 : t.length === 5 ? 26 : 23
+                  : t.length <= 3 ? 26 : t.length === 4 ? 22 : t.length === 5 ? 19 : 17;
               return (
-                <div className="ac-stat-num n-work" style={{ fontSize: size }}>
-                  {s}
+                <div
+                  className={`ac-stat ${it.key === "other" ? "is-holdable" : ""}`}
+                  key={it.key}
+                  {...(it.key === "other"
+                    ? {
+                        onPointerDown: () => setShowOtherDetail(true),
+                        onPointerUp: () => setShowOtherDetail(false),
+                        onPointerLeave: () => setShowOtherDetail(false),
+                        onPointerCancel: () => setShowOtherDetail(false),
+                        onContextMenu: (e) => e.preventDefault(),
+                      }
+                    : {})}
+                >
+                  {it.key === "other" && showOtherDetail && (
+                    <div className="ac-other-pop" data-html2canvas-ignore="true">
+                      {Object.keys(stats.otherByLabel).length === 0 ? (
+                        <div className="ac-other-pop-empty">這個月沒有其他</div>
+                      ) : (
+                        Object.entries(stats.otherByLabel)
+                          .sort((x, y) => y[1] - x[1])
+                          .map(([name, days]) => (
+                            <div className="ac-other-pop-row" key={name}>
+                              <span>{name}</span>
+                              <b>{fmt(days, 4)} 天</b>
+                            </div>
+                          ))
+                      )}
+                    </div>
+                  )}
+                  <div className={`ac-stat-num n-${it.key}`} style={{ fontSize: size }}>
+                    {t}
+                  </div>
+                  <div className="ac-stat-label">{it.label}</div>
                 </div>
               );
-            })()}
-            {!loading && stats.overtimeSum > 0 && (
-              <div className="ac-stat-sub">{fmt(stats.workDaysSum + stats.overtimeSum / 8, 4)}天</div>
-            )}
-            <div className="ac-stat-label">出工</div>
+            })}
           </div>
-          <div className="ac-stat">
-            <div className="ac-stat-num n-off">{loading ? "–" : fmt(stats.offSum, 2)}</div>
-            <div className="ac-stat-label">排休</div>
-          </div>
-          <div className="ac-stat">
-            <div className="ac-stat-num n-holiday">{loading ? "–" : fmt(stats.holidaySum, 2)}</div>
-            <div className="ac-stat-label">公休</div>
-          </div>
-          <div className="ac-stat">
-            <div className="ac-stat-num n-unset">{loading ? "–" : stats.unset}</div>
-            <div className="ac-stat-label">未排定</div>
-          </div>
-        </div>
+        ))}
         {!loading && stats.overtimeSum > 0 && (
           <p className="ac-overtime-line">
-            本月加班共 <b>{fmt(stats.overtimeSum, 2)}</b> 小時
+            本月加班共 <b>{fmt(stats.overtimeSum, 4)}</b> 小時（<b>{fmt(stats.overtimeSum / STANDARD_DAY_HOURS, 4)}</b> 天）
           </p>
         )}
         {storageError && <p className="ac-note">＊本機儲存空間無法寫入（可能是無痕模式或容量已滿），資料可能無法保留</p>}
@@ -775,193 +1069,94 @@ export default function AttendanceCalendar() {
               <span className="ac-sheet-weekday">星期{WEEKDAYS[activeDate.getDay()]}</span>
             </div>
 
-            <div className="ac-seg">
-              <button className={`seg-none ${draftStatus === "none" ? "is-active" : ""}`} onClick={() => selectStatus("none")}>
-                未排定
+            {draftSegs.map((g, i) => (
+              <div className={i > 0 ? "ac-second" : ""} key={i}>
+                <div className="ac-pick-row">
+                  <span className="ac-pick-label">{i === 0 ? "我今天" : "然後"}</span>
+                  <select
+                    className={`ac-select ac-select-status st-${g.status}`}
+                    value={g.status}
+                    onChange={(e) => updateSeg(i, { status: e.target.value })}
+                  >
+                    {STATUS_LIST.map((s) => (
+                      <option key={s.value} value={s.value}>
+                        {s.label}
+                      </option>
+                    ))}
+                  </select>
+                  {i > 0 && (
+                    <button className="ac-seg-remove" onClick={() => removeSeg(i)} aria-label="移除這一段">
+                      ✕
+                    </button>
+                  )}
+                </div>
+                {g.status === "other" && (
+                  <input
+                    className="ac-other-input"
+                    type="text"
+                    maxLength={10}
+                    placeholder="請輸入，例如：病假、事假、公休"
+                    value={g.label}
+                    onChange={(e) => updateSeg(i, { label: e.target.value })}
+                  />
+                )}
+                <div className="ac-pick-row">
+                  <input
+                    className="ac-time-input"
+                    type="time"
+                    value={g.start}
+                    onChange={(e) => e.target.value && updateSeg(i, { start: e.target.value })}
+                  />
+                  <span className="ac-pick-dash">到</span>
+                  <input
+                    className="ac-time-input"
+                    type="time"
+                    value={g.end}
+                    onChange={(e) => e.target.value && updateSeg(i, { end: e.target.value })}
+                  />
+                </div>
+              </div>
+            ))}
+
+            {draftSegs.length < MAX_SEGS && (
+              <button className="ac-second-add" onClick={addSeg}>
+                ＋ 然後…（加第 {draftSegs.length + 1} 段時間）
               </button>
-              <button className={`seg-work ${draftStatus === "work" ? "is-active" : ""}`} onClick={() => selectStatus("work")}>
-                出工
-              </button>
-              <button className={`seg-off ${draftStatus === "off" ? "is-active" : ""}`} onClick={() => selectStatus("off")}>
-                排休
-              </button>
-              <button
-                className={`seg-holiday ${draftStatus === "holiday" ? "is-active" : ""}`}
-                onClick={() => selectStatus("holiday")}
-              >
-                公休
-              </button>
+            )}
+
+            <div className="ac-preview">
+              {!preview.valid ? (
+                <span className="ac-preview-warn">{preview.error}</span>
+              ) : (
+                <>
+                  {(preview.regularHours > 0 || (preview.offHours === 0 && preview.otherHours === 0)) && (
+                    <div>
+                      出工 <b>{fmt(preview.regularHours, 4)}</b> 小時（<b>{fmt(preview.workDays, 4)}</b> 天）
+                    </div>
+                  )}
+                  {preview.overtimeHours > 0 && (
+                    <div className="ac-preview-ot">
+                      加班 <b>{fmt(preview.overtimeHours, 4)}</b> 小時（加班 <b>{fmt(preview.overtimeDays, 4)}</b> 天）
+                    </div>
+                  )}
+                  {restRows.map((row) => (
+                    <div className={`ac-preview-rest t-${row.type}`} key={row.key}>
+                      {row.name} <b>{fmt(row.h, 4)}</b> 小時（<b>{fmt(row.h / STANDARD_DAY_HOURS, 4)}</b> 天）
+                    </div>
+                  ))}
+                </>
+              )}
             </div>
-
-            {draftStatus === "work" && (
-              <>
-                <div className="ac-timerow">
-                  <label className="ac-timefield">
-                    <span>開始時間</span>
-                    <input
-                      type="time"
-                      value={draftStart}
-                      disabled={draftWorkFullDay}
-                      onChange={(e) => setDraftStart(e.target.value)}
-                    />
-                  </label>
-                  <label className="ac-timefield">
-                    <span>結束時間</span>
-                    <input
-                      type="time"
-                      value={draftEnd}
-                      disabled={draftWorkFullDay}
-                      onChange={(e) => setDraftEnd(e.target.value)}
-                    />
-                  </label>
-                </div>
-                <div className="ac-toggle-row">
-                  <button
-                    type="button"
-                    className={`ac-fullday-toggle ac-fullday-toggle-work ${draftWorkFullDay ? "" : "is-off"}`}
-                    onClick={toggleWorkFullDay}
-                  >
-                    整日
-                  </button>
-                </div>
-              </>
-            )}
-
-            {draftStatus === "off" && (
-              <>
-                <div className="ac-timerow">
-                  <label className="ac-timefield">
-                    <span>開始時間</span>
-                    <input
-                      type="time"
-                      value={draftStart}
-                      disabled={draftOffFullDay}
-                      onChange={(e) => setDraftStart(e.target.value)}
-                    />
-                  </label>
-                  <label className="ac-timefield">
-                    <span>結束時間</span>
-                    <input
-                      type="time"
-                      value={draftEnd}
-                      disabled={draftOffFullDay}
-                      onChange={(e) => setDraftEnd(e.target.value)}
-                    />
-                  </label>
-                </div>
-                <div className="ac-toggle-row">
-                  <button
-                    type="button"
-                    className={`ac-fullday-toggle ${draftOffFullDay ? "" : "is-off"}`}
-                    onClick={toggleOffFullDay}
-                  >
-                    整日
-                  </button>
-                </div>
-              </>
-            )}
-
-            {draftStatus === "holiday" && (
-              <>
-                <div className="ac-timerow">
-                  <label className="ac-timefield">
-                    <span>開始時間</span>
-                    <input
-                      type="time"
-                      value={draftStart}
-                      disabled={draftHolidayFullDay}
-                      onChange={(e) => setDraftStart(e.target.value)}
-                    />
-                  </label>
-                  <label className="ac-timefield">
-                    <span>結束時間</span>
-                    <input
-                      type="time"
-                      value={draftEnd}
-                      disabled={draftHolidayFullDay}
-                      onChange={(e) => setDraftEnd(e.target.value)}
-                    />
-                  </label>
-                </div>
-                <div className="ac-toggle-row">
-                  <button
-                    type="button"
-                    className={`ac-fullday-toggle ac-fullday-toggle-holiday ${draftHolidayFullDay ? "" : "is-off"}`}
-                    onClick={toggleHolidayFullDay}
-                  >
-                    整日
-                  </button>
-                </div>
-              </>
-            )}
-
-            {draftStatus === "work" && (
-              <div className="ac-preview">
-                {workPreview.valid ? (
-                  <>
-                    正常工時 <b>{fmt(workPreview.regularHours, 2)}</b> 小時（<b>{fmt(workPreview.dayFraction, 3)}</b> 天）
-                    {workPreview.overtimeHours > 0 && (
-                      <span className="ac-preview-ot"> ・加班 {fmt(workPreview.overtimeHours, 2)} 小時</span>
-                    )}
-                  </>
-                ) : (
-                  <span className="ac-preview-warn">結束時間需晚於開始時間</span>
-                )}
-              </div>
-            )}
-            {draftStatus === "work" && (
-              <p className="ac-rule-note">
-                點「整日」可切換標準全天／自訂時數；午休 12:00–13:00 不計工時，正常工時滿 8 小時算 1 天，17:00 後為加班
-              </p>
-            )}
-
-            {draftStatus === "off" && (
-              <div className="ac-preview">
-                {offPreview.valid ? (
-                  draftOffFullDay ? (
-                    <>整日排休（<b>1</b> 天），不列入工作時數</>
-                  ) : (
-                    <>
-                      排休 <b>{fmt(offPreview.offHours, 2)}</b> 小時（<b>{fmt(offPreview.offFraction, 3)}</b> 天）
-                      ・其餘出工 <b>{fmt(offPreview.workHours, 2)}</b> 小時（<b>{fmt(offPreview.dayFraction, 3)}</b> 天）
-                    </>
-                  )
-                ) : (
-                  <span className="ac-preview-warn">結束時間需晚於開始時間</span>
-                )}
-              </div>
-            )}
-            {draftStatus === "off" && (
-              <p className="ac-rule-note">
-                點「整日」可切換整天排休／自訂時段；未列入排休、落在 08:00–17:00（扣除午休）的時間視為當日出工
-              </p>
-            )}
-
-            {draftStatus === "holiday" && (
-              <div className="ac-preview">
-                {offPreview.valid ? (
-                  draftHolidayFullDay ? (
-                    <>整日公休（<b>1</b> 天），不列入工作時數</>
-                  ) : (
-                    <>
-                      公休 <b>{fmt(offPreview.offHours, 2)}</b> 小時（<b>{fmt(offPreview.offFraction, 3)}</b> 天）
-                      ・其餘出工 <b>{fmt(offPreview.workHours, 2)}</b> 小時（<b>{fmt(offPreview.dayFraction, 3)}</b> 天）
-                    </>
-                  )
-                ) : (
-                  <span className="ac-preview-warn">結束時間需晚於開始時間</span>
-                )}
-              </div>
-            )}
-            {draftStatus === "holiday" && (
-              <p className="ac-rule-note">
-                點「整日」可切換整天公休／自訂時段；未列入公休、落在 08:00–17:00（扣除午休）的時間視為當日出工
-              </p>
-            )}
+            <p className="ac-rule-note">午休 12:00–13:00 不計工時，17:00 後為加班</p>
 
             <button className="ac-confirm" disabled={confirmDisabled} onClick={handleConfirm}>
               完成
             </button>
+            {statusMap[activeDay] && (
+              <button className="ac-clear" onClick={() => commitDay(activeDay, null)}>
+                清除這天（改回未排定）
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -981,7 +1176,7 @@ export default function AttendanceCalendar() {
           還原資料
         </button>
         <button className="ac-backup-btn" onClick={() => setShowRules(true)}>
-          規則
+          規則設定
         </button>
         <input
           ref={importRef}
@@ -995,7 +1190,21 @@ export default function AttendanceCalendar() {
       {(showDisclaimer || showRules) && (
         <div className="ac-backdrop ac-disclaimer-backdrop">
           <div className="ac-sheet ac-disclaimer" role="dialog" aria-modal="true" aria-label="免責聲明與出勤數規則">
-            <div className="ac-disclaimer-title">免責聲明與出勤數規則</div>
+            <div className="ac-disclaimer-title">{showRules && !showDisclaimer ? "規則設定" : "免責聲明與出勤數規則"}</div>
+            {showRules && !showDisclaimer && (
+              <div className="ac-card-box">
+                <div className="ac-card-title">設定</div>
+                <div className="ac-setting-label">月曆一週從哪天開始</div>
+                <div className="ac-seg ac-seg-setting">
+                  <button className={`seg-work ${weekStart === 0 ? "is-active" : ""}`} onClick={() => changeWeekStart(0)}>
+                    禮拜日
+                  </button>
+                  <button className={`seg-work ${weekStart === 1 ? "is-active" : ""}`} onClick={() => changeWeekStart(1)}>
+                    禮拜一
+                  </button>
+                </div>
+              </div>
+            )}
             <div className="ac-card-box">
               <div className="ac-card-title">免責聲明</div>
               <ol className="ac-disclaimer-list">
