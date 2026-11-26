@@ -236,6 +236,22 @@ export default function AttendanceCalendar() {
       localStorage.setItem(WEEK_START_KEY, String(v));
     } catch {}
   };
+
+  // 每日工資（輸入後立刻自動存進手機）
+  const WAGE_KEY = "atc-setting:daily-wage";
+  const [dailyWage, setDailyWage] = useState(() => {
+    try {
+      return localStorage.getItem(WAGE_KEY) || "";
+    } catch {
+      return "";
+    }
+  });
+  const updateWage = (v) => {
+    setDailyWage(v);
+    try {
+      localStorage.setItem(WAGE_KEY, v);
+    } catch {}
+  };
   const handleConfirmDisclaimer = () => {
     if (dontShowAgain) {
       try {
@@ -449,6 +465,10 @@ export default function AttendanceCalendar() {
     }
     return { workDaysSum, overtimeSum, restDays, otherByLabel, unset: daysInMonth - setCount };
   }, [statusMap, daysInMonth]);
+
+  const payDays = Number((stats.workDaysSum + stats.overtimeSum / STANDARD_DAY_HOURS).toFixed(4));
+  const wageNum = Number(dailyWage) || 0;
+  const expectedPay = Math.round(wageNum * payDays);
 
   const activeDate = activeDay ? new Date(year, monthIndex, activeDay) : null;
   const confirmDisabled = !preview.valid;
@@ -888,6 +908,12 @@ export default function AttendanceCalendar() {
         .ac-seg-setting { margin-bottom:10px; background:var(--paper); }
         .ac-dontshow { display:flex; align-items:center; justify-content:center; gap:12px; margin:6px 0 14px; font-size:22px; color:var(--ink); cursor:pointer; }
         .ac-dontshow input { width:28px; height:28px; accent-color: var(--work); cursor:pointer; margin:0; }
+        .ac-field { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px; font-size:18px; color:var(--ink); }
+        .ac-field input { width:130px; font-size:20px; padding:10px 8px; border:1px solid var(--rule); border-radius:10px; background:#fff; color:var(--ink); text-align:right; }
+        .ac-calc { font-size:18px; line-height:1.9; color:var(--ink); margin-bottom:6px; }
+        .ac-calc b { font-family:'Noto Serif TC', serif; font-size:22px; }
+        .ac-calc-pay { color: var(--work); }
+        .ac-field-note { font-size:14px; line-height:1.5; color:var(--ink-soft); margin:0 0 10px; }
       `}</style>
 
       <div ref={captureRef} className="ac-capture">
@@ -1203,6 +1229,31 @@ export default function AttendanceCalendar() {
                     禮拜一
                   </button>
                 </div>
+              </div>
+            )}
+            {showRules && !showDisclaimer && (
+              <div className="ac-card-box">
+                <div className="ac-card-title">預計薪資</div>
+                <label className="ac-field">
+                  <span>每日工資（元）</span>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    placeholder="例如 2500"
+                    value={dailyWage}
+                    onChange={(e) => updateWage(e.target.value.replace(/\D/g, ""))}
+                  />
+                </label>
+                <div className="ac-calc">
+                  <div>
+                    × 出工日 <b>{fmt(payDays, 4)}</b> 天
+                  </div>
+                  <div>
+                    = 預計薪資 <b className="ac-calc-pay">{wageNum > 0 ? "$" + expectedPay.toLocaleString("en-US") : "—"}</b>
+                  </div>
+                </div>
+                <p className="ac-field-note">備註：未扣勞健保。出工日含加班（8 小時 = 1 天），為目前看的這個月。</p>
               </div>
             )}
             <div className="ac-card-box">
