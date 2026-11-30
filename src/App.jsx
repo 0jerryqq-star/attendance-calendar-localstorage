@@ -1275,7 +1275,6 @@ export default function AttendanceCalendar() {
                 <li>公假、事假、工傷假、公休會包含在最低出勤的 22 天裡，但不計薪。</li>
                 <li>每月加班時數 8 小時為 1 天。</li>
                 <li>每月出工滿 25 日，且無遲到、病假、臨時請假，為全勤。</li>
-                <li>非因個人因素，而係因公司公休致無法出工者，當月實際出工日數達 23 日以上者，仍視為全勤。</li>
               </ol>
             </div>
             {showRules && !showDisclaimer ? (
