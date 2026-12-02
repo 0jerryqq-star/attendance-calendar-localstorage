@@ -542,24 +542,29 @@ export default function AttendanceCalendar() {
     }
     const d = new Date();
     const fileName = `我愛鐵支撐-備份-${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}.json`;
-    const blob = new Blob([JSON.stringify(data)], { type: "application/json" });
-    const file = new File([blob], fileName, { type: "application/json" });
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      try {
-        await navigator.share({ files: [file], title: fileName });
-      } catch (e) {
-        // 使用者取消分享
-      }
-    } else {
-      const url = URL.createObjectURL(blob);
+    const json = JSON.stringify(data);
+    // 安卓的分享選單（LINE 等）不接受 application/json，所以用 text/plain 當檔案類型，檔名仍是 .json
+    const shareFile = new File([json], fileName, { type: "text/plain" });
+    const download = () => {
+      const url = URL.createObjectURL(new Blob([json], { type: "application/json" }));
       const a = document.createElement("a");
       a.href = url;
       a.download = fileName;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
+    if (navigator.share) {
+      try {
+        await navigator.share({ files: [shareFile], title: fileName });
+        return;
+      } catch (e) {
+        if (e && e.name === "AbortError") return; // 使用者自己取消
+        // 其他原因失敗（例如這台手機不支援分享檔案）→ 改成直接下載
+      }
     }
+    download();
   };
 
   // 還原：選擇之前備份的 JSON 檔，寫回本機儲存
