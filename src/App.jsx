@@ -43,7 +43,13 @@ function normalizeEntry(entry) {
 }
 function normalizeMonth(map) {
   const out = {};
-  for (const d of Object.keys(map || {})) out[d] = normalizeEntry(map[d]);
+  for (const d of Object.keys(map || {})) {
+    try {
+      out[d] = normalizeEntry(map[d]);
+    } catch (e) {
+      out[d] = map[d]; // 單日資料有問題時原樣保留，不要整個月清空
+    }
+  }
   return out;
 }
 
@@ -297,15 +303,22 @@ export default function AttendanceCalendar() {
   };
 
   // 每次月份切換（key 改變）時，從 localStorage 讀取該月的資料
+  // dataKeyRef：目前畫面上的資料「屬於哪個月」；dirtyRef：使用者是否真的改過內容。
+  // 只有使用者真的編輯過才寫入，而且一律寫到資料所屬的月份，不會寫錯月、也不會因為讀取失敗而清空。
+  const dataKeyRef = useRef(null);
+  const dirtyRef = useRef(false);
   useEffect(() => {
     setLoading(true);
-    setLoaded(false);
+    dirtyRef.current = false;
     try {
       const raw = localStorage.getItem(key);
-      setStatusMap(raw ? normalizeMonth(JSON.parse(raw)) : {});
+      const map = raw ? normalizeMonth(JSON.parse(raw)) : {};
+      dataKeyRef.current = key;
+      setStatusMap(map);
       setStorageError(false);
     } catch (e) {
-      // 讀取失敗（例如資料損毀或無痕模式限制）時，畫面顯示為空月份
+      // 讀取失敗：畫面顯示空月份，但「不會」把空資料寫回去蓋掉原本的內容
+      dataKeyRef.current = null;
       setStatusMap({});
       setStorageError(true);
     } finally {
@@ -314,20 +327,16 @@ export default function AttendanceCalendar() {
     }
   }, [key]);
 
-  // statusMap 每次變動就自動存回 localStorage，App 關掉再打開也讀得到。
-  // 注意：這裡故意不把 key 放進依賴陣列——只在 statusMap／loaded 真的改變時才存檔，
-  // 避免切換月份的那一瞬間，用「還沒更新的舊資料」誤存到「新月份的 key」底下。
   useEffect(() => {
-    if (!loaded) return; // 讀取完成前先不要存，避免把剛載入的資料覆蓋成空物件
+    if (!dirtyRef.current || !dataKeyRef.current) return;
+    dirtyRef.current = false;
     try {
-      localStorage.setItem(key, JSON.stringify(statusMap));
+      localStorage.setItem(dataKeyRef.current, JSON.stringify(statusMap));
       setStorageError(false);
     } catch (e) {
-      // 儲存失敗（例如容量已滿）時提示使用者，畫面上的狀態仍會保留
       setStorageError(true);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [statusMap, loaded]);
+  }, [statusMap]);
 
   useEffect(() => {
     if (activeDay == null) return;
@@ -340,6 +349,13 @@ export default function AttendanceCalendar() {
   }, [activeDay]);
 
   const commitDay = (day, entry) => {
+    if (!dataKeyRef.current) {
+      // 這個月讀取失敗過：先不要存，避免覆蓋原本的資料
+      setStorageError(true);
+      setActiveDay(null);
+      return;
+    }
+    dirtyRef.current = true;
     setStatusMap((prev) => {
       const next = { ...prev };
       if (entry === null) delete next[day];
@@ -563,6 +579,8 @@ export default function AttendanceCalendar() {
         if (!window.confirm(`將還原 ${keys.length} 個月份的資料，會覆蓋目前相同月份的內容，確定嗎？`)) return;
         keys.forEach((k) => localStorage.setItem(k, JSON.stringify(data[k])));
         const current = localStorage.getItem(key);
+        dirtyRef.current = false;
+        dataKeyRef.current = key;
         setStatusMap(current ? normalizeMonth(JSON.parse(current)) : {});
         alert("還原完成");
       } catch (err) {
