@@ -743,6 +743,7 @@ export default function AttendanceCalendar() {
         .ac-daynum.is-ring-injury { border-color: var(--injury); color: var(--injury); }
         .ac-daynum.is-ring-other { border-color: var(--other); color: var(--other); }
         .ac-worklabel.is-rest-tag { font-weight:700; }
+        .ac-worklabel.t-off { color: var(--off); }
         .ac-worklabel.t-holiday, .ac-preview-rest.t-holiday { color: var(--holiday); }
         .ac-worklabel.t-personal, .ac-preview-rest.t-personal { color: var(--personal); }
         .ac-worklabel.t-official, .ac-preview-rest.t-official { color: var(--official); }
@@ -996,10 +997,13 @@ export default function AttendanceCalendar() {
             const isHalfRest = isRestType && restDays < 1;
             const hasWorkHours = entry && ((entry.regularHours || 0) > 0 || (entry.overtimeHours || 0) > 0);
             const hours = entry ? entry.regularHours || 0 : 0;
-            // 整天沒上班（排休以外）時，日期下面顯示假別名稱（最多 3 個字）
+            // 整天沒上班時，日期下面顯示假別名稱（最多 3 個字）
             const restTag =
-              !hasWorkHours && !hasOff && isRestType
-                ? (restSegs[0].status === "other" ? restSegs[0].label || "其他" : STATUS_LABEL[restSegs[0].status]).slice(0, 3)
+              !hasWorkHours && isRestType
+                ? (() => {
+                    const tagSeg = hasOff ? restSegs.find((g) => g.status === "off") : restSegs[0];
+                    return (tagSeg.status === "other" ? tagSeg.label || "其他" : STATUS_LABEL[tagSeg.status]).slice(0, 3);
+                  })()
                 : null;
             return (
               <button
