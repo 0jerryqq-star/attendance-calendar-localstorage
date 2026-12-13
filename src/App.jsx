@@ -37,9 +37,10 @@ function cleanSeg(g) {
 
 function normalizeEntry(entry) {
   if (!entry) return entry;
-  if (entry.segments && entry.segments.length) return buildEntry(entry.segments);
+  const withNote = (e) => (entry.note ? { ...e, note: String(entry.note) } : e);
+  if (entry.segments && entry.segments.length) return withNote(buildEntry(entry.segments));
   // 舊資料：只有一段，轉成 segments 格式再重新計算（算法跟舊版相同）
-  return buildEntry([{ status: entry.status, start: entry.start || WORK_START, end: entry.end || WORK_END, label: entry.label }]);
+  return withNote(buildEntry([{ status: entry.status, start: entry.start || WORK_START, end: entry.end || WORK_END, label: entry.label }]));
 }
 function normalizeMonth(map) {
   const out = {};
@@ -215,6 +216,7 @@ export default function AttendanceCalendar() {
   const MAX_SEGS = 5;
   const [draftSegs, setDraftSegs] = useState([{ status: "work", start: WORK_START, end: WORK_END, label: "" }]);
   const updateSeg = (i, patch) => setDraftSegs((list) => list.map((g, k) => (k === i ? { ...g, ...patch } : g)));
+  const [draftNote, setDraftNote] = useState("");
   const [saving, setSaving] = useState(false);
   const DISCLAIMER_KEY = "attendance-calendar:disclaimer-hidden";
   const [showDisclaimer, setShowDisclaimer] = useState(() => {
@@ -344,6 +346,7 @@ export default function AttendanceCalendar() {
     const segs = entry && entry.segments ? entry.segments : [];
     // 還沒排定的日子，預設「出工 08:00–17:00」，直接按完成就好
     const a = segs[0] || { status: "work", start: WORK_START, end: WORK_END };
+    setDraftNote((entry && entry.note) || "");
     setDraftSegs((segs.length ? segs : [a]).map((g) => ({ status: g.status, start: g.start, end: g.end, label: g.label || "" })));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeDay]);
@@ -407,7 +410,10 @@ export default function AttendanceCalendar() {
 
   const handleConfirm = () => {
     if (!preview.valid) return;
-    commitDay(activeDay, buildEntry(draftSegs));
+    const built = buildEntry(draftSegs);
+    const note = draftNote.trim().slice(0, 100);
+    if (note) built.note = note;
+    commitDay(activeDay, built);
   };
 
   const goMonth = (delta) => {
@@ -901,6 +907,13 @@ export default function AttendanceCalendar() {
           font-size:22px; font-weight:700; cursor:pointer; transition: opacity .15s ease;
         }
         .ac-confirm:disabled { opacity:.4; cursor:not-allowed; }
+        .ac-note-input {
+          width:100%; box-sizing:border-box; margin-top:12px; padding:14px; font-size:18px;
+          border:1px solid var(--rule); border-radius:10px; background:#fff; color:var(--ink);
+          font-family:'Noto Sans TC', sans-serif;
+        }
+        .ac-note-input::placeholder { color:var(--ink-soft); font-size:15px; }
+        .ac-note-dot { position:absolute; top:4px; right:6px; width:7px; height:7px; border-radius:50%; background:var(--ink-soft); }
 
         button:focus-visible { outline: 2px solid var(--work); outline-offset:2px; }
 
@@ -1019,6 +1032,7 @@ export default function AttendanceCalendar() {
                 >
                   {cell.day}
                 </span>
+                {entry && entry.note && <span className="ac-note-dot" title={entry.note} />}
                 <span
                   className={`ac-worklabel ${hasWorkHours || restTag ? "" : "is-placeholder"} ${restTag ? `is-rest-tag t-${ringType}` : ""}`}
                 >
@@ -1205,6 +1219,16 @@ export default function AttendanceCalendar() {
             <button className="ac-confirm" disabled={confirmDisabled} onClick={handleConfirm}>
               完成
             </button>
+            <input
+              className="ac-note-input"
+              type="text"
+              maxLength={100}
+              value={draftNote}
+              onChange={(e) => setDraftNote(e.target.value)}
+              placeholder="備註（選填，按上方「完成」才會儲存）"
+              aria-label="備註"
+              translate="no"
+            />
             {statusMap[activeDay] && (
               <button className="ac-clear" onClick={() => commitDay(activeDay, null)}>
                 清除這天（改回未排定）
