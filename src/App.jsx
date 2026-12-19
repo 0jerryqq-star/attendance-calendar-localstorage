@@ -906,6 +906,7 @@ export default function AttendanceCalendar() {
           width:100%; padding:18px; border-radius:10px; border:none; background:var(--ink); color:#fff;
           font-size:22px; font-weight:700; cursor:pointer; transition: opacity .15s ease;
         }
+        .ac-version { text-align:center; font-size:12px; color:var(--ink-soft); margin:10px 0 0; }
         .ac-confirm:disabled { opacity:.4; cursor:not-allowed; }
         .ac-note-input {
           width:100%; box-sizing:border-box; margin-top:12px; padding:14px; font-size:18px;
@@ -1243,6 +1244,7 @@ export default function AttendanceCalendar() {
         {saving ? "產生圖片中…" : "存圖"}
       </button>
 
+      <div className="ac-version" translate="no">版本 2026-12-19</div>
       <div className="ac-backup-row">
         <button className="ac-backup-btn" onClick={handleExportBackup}>
           <Download size={16} />
